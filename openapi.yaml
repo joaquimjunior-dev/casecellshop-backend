@@ -1,0 +1,325 @@
+openapi: 3.0.3
+info:
+  title: CaseCellShop API
+  description: |
+    Backend API for CaseCellShop — exposes product catalog with cache,
+    async checkout initiation, and order status tracking.
+  version: 1.0.0
+  contact:
+    name: CaseCellShop Engineering
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+
+tags:
+  - name: Products
+    description: Product catalog with cache
+  - name: Checkout
+    description: Async checkout flow
+  - name: Orders
+    description: Order status tracking
+  - name: Internal
+    description: Health and metrics
+
+paths:
+  /products:
+    get:
+      tags: [Products]
+      summary: List all products
+      description: |
+        Returns the full product catalog. Uses cache-aside strategy (Redis/in-memory)
+        with TTL of 2 minutes. Cache hit is indicated by `source: "cache"`.
+      parameters:
+        - in: header
+          name: x-correlation-id
+          schema:
+            type: string
+            format: uuid
+          description: Client-provided correlation ID for distributed tracing
+      responses:
+        '200':
+          description: Product list (from cache or ERP)
+          headers:
+            x-correlation-id:
+              schema: { type: string }
+            x-request-id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Product'
+                  source:
+                    type: string
+                    enum: [cache, erp]
+                    description: Indicates whether data came from cache or upstream ERP
+        '503':
+          description: Cache stampede detected — retry after short delay
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /products/{id}:
+    get:
+      tags: [Products]
+      summary: Get product by ID
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Single product
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Product'
+        '404':
+          description: Product not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /checkout:
+    post:
+      tags: [Checkout]
+      summary: Initiate async checkout
+      description: |
+        Creates an order, reserves stock atomically (prevents overselling),
+        and enqueues the order for async ERP processing.
+
+        Returns 202 Accepted immediately. Use GET /orders/{orderId}/status to poll for completion.
+
+        Supports idempotency via the `Idempotency-Key` header — safe to retry on network errors.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema:
+            type: string
+            format: uuid
+          description: Client-generated key to prevent duplicate orders on retry
+        - in: header
+          name: x-correlation-id
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckoutRequest'
+            example:
+              customerId: CUST-001
+              items:
+                - productId: prod-001
+                  quantity: 2
+      responses:
+        '202':
+          description: Order accepted and queued for processing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckoutResponse'
+        '400':
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Insufficient stock
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockError'
+        '422':
+          description: Product not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /orders/{orderId}/status:
+    get:
+      tags: [Orders]
+      summary: Get order status
+      description: |
+        Poll this endpoint after receiving 202 from POST /checkout.
+
+        Order lifecycle: PENDING → QUEUED → PROCESSING → COMPLETED | FAILED
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string }
+          example: ORD-A1B2C3D4
+      responses:
+        '200':
+          description: Order status and details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderStatus'
+        '404':
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /health:
+    get:
+      tags: [Internal]
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  timestamp: { type: string, format: date-time }
+
+  /metrics:
+    get:
+      tags: [Internal]
+      summary: Prometheus-compatible metrics
+      description: Exposes counters, gauges, and histograms for cache, checkout, queue, and ERP.
+      responses:
+        '200':
+          description: Metrics in text format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  schemas:
+    Product:
+      type: object
+      required: [id, sku, name, price, category]
+      properties:
+        id:
+          type: string
+          example: prod-001
+        sku:
+          type: string
+          example: CASE-IP15-BLK
+        name:
+          type: string
+          example: Capinha iPhone 15 Pro - Preta Fosca
+        description:
+          type: string
+        price:
+          type: number
+          format: float
+          example: 49.90
+        category:
+          type: string
+          example: iPhone
+        imageUrl:
+          type: string
+          format: uri
+
+    CheckoutRequest:
+      type: object
+      required: [customerId, items]
+      properties:
+        customerId:
+          type: string
+          example: CUST-001
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [productId, quantity]
+            properties:
+              productId:
+                type: string
+                example: prod-001
+              quantity:
+                type: integer
+                minimum: 1
+                example: 2
+
+    CheckoutResponse:
+      type: object
+      properties:
+        orderId:
+          type: string
+          example: ORD-A1B2C3D4
+        status:
+          type: string
+          enum: [QUEUED]
+        message:
+          type: string
+        links:
+          type: object
+          properties:
+            status:
+              type: string
+              example: /orders/ORD-A1B2C3D4/status
+
+    OrderStatus:
+      type: object
+      properties:
+        orderId:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, QUEUED, PROCESSING, COMPLETED, FAILED, CANCELLED]
+        customerId:
+          type: string
+        totalAmount:
+          type: number
+        items:
+          type: array
+          items:
+            type: object
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+        erpOrderId:
+          type: string
+          description: Present only when status is COMPLETED
+        failureReason:
+          type: string
+          description: Present only when status is FAILED
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+
+    StockError:
+      type: object
+      properties:
+        error:
+          type: string
+          example: Insufficient stock
+        detail:
+          type: string
+          example: "Available: 2"
+        sku:
+          type: string
